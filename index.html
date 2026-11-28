@@ -1,0 +1,531 @@
+<title>ASCII-открытки ко Дню матери</title>
+<style>
+/* Layout: one full-bleed canvas, greeting in the lower third, scene switcher at the bottom. Single dark look on purpose. */
+:root {
+  --bg: #000000;
+  --rose: #f58bb9;
+  --blush: #ffcde1;
+  --gold: #ffbe32;
+  --u: 1px;
+  color-scheme: dark;
+}
+html, body { height: 100%; }
+body { margin: 0; background: var(--bg); color: var(--blush); overflow: hidden; font-family: Inter, "Segoe UI", system-ui, sans-serif; }
+canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; background: var(--bg); cursor: pointer; }
+.greeting {
+  position: fixed; left: 0; right: 0; top: 74.5%;
+  text-align: center; pointer-events: none; opacity: 0;
+  padding-inline: 16px;
+}
+.greeting h1 {
+  margin: 0; font-weight: 800; font-size: calc(80 * var(--u)); line-height: 1.12;
+  color: var(--blush); text-wrap: balance;
+  text-shadow: 0 0 calc(28 * var(--u)) rgba(245, 139, 185, .45);
+}
+.greeting p { margin: calc(16 * var(--u)) 0 0; font-size: calc(42 * var(--u)); color: var(--blush); opacity: .85; text-wrap: balance; }
+.nav {
+  position: fixed; left: 0; right: 0; bottom: max(12px, env(safe-area-inset-bottom, 0px));
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 8px;
+  padding-inline: max(16px, env(safe-area-inset-left, 0px));
+}
+.nav button {
+  appearance: none; border: 1px solid rgba(245, 139, 185, .28); background: transparent; color: var(--rose);
+  font: inherit; font-size: 12px; letter-spacing: .08em; text-transform: uppercase;
+  padding: 9px 14px; min-height: 36px; border-radius: 999px; opacity: .55; cursor: pointer;
+}
+.nav button[aria-current="true"] { opacity: 1; background: rgba(245, 139, 185, .14); border-color: var(--rose); }
+.nav button:focus-visible { outline: 2px solid var(--blush); outline-offset: 2px; }
+</style>
+
+<canvas id="c" aria-label="Анимация из ASCII-символов"></canvas>
+<div class="greeting" id="greet"><h1 id="t1"></h1><p id="t2"></p></div>
+<nav class="nav" id="nav" aria-label="Выбор анимации"></nav>
+
+<script>
+// ---- Настройки: поменяйте тексты здесь ----
+const CONFIG = {
+  period: 12.4,   // длина одной сцены, сек
+  texts: {
+    rose:      ["С Днём матери!", "Мы тебя любим"],
+    heart:     ["Спасибо тебе", "за тепло, заботу и любовь"],
+    butterfly: ["Ты делаешь наш дом светлее", "С Днём матери!"],
+    tulips:    ["Здоровья, радости и счастья", "С Днём матери!"],
+  },
+};
+// -------------------------------------------
+
+const cv = document.getElementById("c");
+const ctx = cv.getContext("2d");
+const greet = document.getElementById("greet");
+const t1 = document.getElementById("t1"), t2 = document.getElementById("t2");
+
+const RAMP = ".:-=+*#%@";
+const T0 = 8.2;                      // момент, когда сцена начинает рассыпаться
+const MAXM = 80000;
+
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const rnd = mulberry32(7);
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const sstep = x => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
+const lerp = (a, b, t) => a + (b - a) * t;
+
+// общие буферы кадра
+const R1 = new Float32Array(MAXM), R2 = new Float32Array(MAXM), R3 = new Float32Array(MAXM);
+for (let i = 0; i < MAXM; i++) { R1[i] = rnd(); R2[i] = rnd(); R3[i] = rnd(); }
+const SX = new Float32Array(MAXM), SY = new Float32Array(MAXM), SD = new Float32Array(MAXM), SH = new Float32Array(MAXM);
+
+function makeScene(key, label, M) {
+  const F = () => new Float32Array(M);
+  return {
+    key, label, M, size: 1,
+    px: F(), py: F(), pz: F(), nx: F(), ny: F(), nz: F(),
+    cr: F(), cg: F(), cb: F(), ao: new Float32Array(M).fill(1),
+    build: null,
+    pulse: () => 1,
+    view: T => ({ yaw: 0.5 + 0.85 * T, elev: 0.66 }),
+  };
+}
+
+// нормали по сетке nu x nv, лежащей в массивах сцены начиная с start
+function gridNormals(sc, start, nu, nv) {
+  const { px, py, pz, nx, ny, nz } = sc;
+  for (let i = 0; i < nu; i++) {
+    const ip = Math.min(i + 1, nu - 1), im = Math.max(i - 1, 0);
+    for (let j = 0; j < nv; j++) {
+      const jp = Math.min(j + 1, nv - 1), jm = Math.max(j - 1, 0);
+      const idx = start + i * nv + j;
+      const a1 = start + ip * nv + j, a0 = start + im * nv + j;
+      const b1 = start + i * nv + jp, b0 = start + i * nv + jm;
+      const ux = px[a1] - px[a0], uy = py[a1] - py[a0], uz = pz[a1] - pz[a0];
+      const vx = px[b1] - px[b0], vy = py[b1] - py[b0], vz = pz[b1] - pz[b0];
+      let x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
+      const l = Math.hypot(x, y, z) + 1e-9;
+      nx[idx] = x / l; ny[idx] = y / l; nz[idx] = z / l;
+    }
+  }
+}
+
+/* ======================= 1. РОЗА ======================= */
+function makeRose() {
+  const N = 28, U = 52, V = 52, M = N * U * V;
+  const sc = makeScene("rose", "Роза", M);
+  const F = new Float32Array(N), PHI = new Float32Array(N), LEN = new Float32Array(N),
+        RHO0 = new Float32Array(N), Z0 = new Float32Array(N), WD = new Float32Array(N);
+  for (let k = 0; k < N; k++) {
+    const f = k / (N - 1);
+    F[k] = f; PHI[k] = k * 2.399963; LEN[k] = 0.45 + 0.55 * f;
+    RHO0[k] = 0.03 + 0.14 * f; Z0[k] = 0.12 * (1 - f); WD[k] = 0.45 + 0.55 * f;
+  }
+  const WU = new Float32Array(U);
+  for (let i = 0; i < U; i++) WU[i] = Math.pow(Math.sin(Math.PI * Math.pow(i / (U - 1), 0.55)), 0.65);
+  for (let k = 0, idx = 0; k < N; k++) {
+    const f = F[k];
+    const c0 = [205, 35, 105], c1 = [250, 135, 185];
+    for (let i = 0; i < U; i++) {
+      const u = i / (U - 1), tip = u * u * 0.35;
+      const ao = (0.5 + 0.5 * f) * (0.45 + 0.55 * Math.pow(u, 0.6));
+      for (let j = 0; j < V; j++, idx++) {
+        sc.cr[idx] = lerp(lerp(c0[0], c1[0], f), 255, tip);
+        sc.cg[idx] = lerp(lerp(c0[1], c1[1], f), 190, tip);
+        sc.cb[idx] = lerp(lerp(c0[2], c1[2], f), 215, tip);
+        sc.ao[idx] = ao;
+      }
+    }
+  }
+  const RHO = new Float32Array(U), ZP = new Float32Array(U);
+  sc.build = function (T, bloom) {
+    let zmin = 1e9, zmax = -1e9;
+    for (let k = 0; k < N; k++) {
+      const f = F[k];
+      const a = sstep((bloom - 0.55 * (1 - f)) / 0.45);
+      const th0 = (0.10 + 0.18 * f) + ((0.35 + 1.45 * f) - (0.10 + 0.18 * f)) * a;
+      const curl = -0.5 * (1 - a) + (0.4 + 1.1 * f) * a;
+      let rho = RHO0[k], z = Z0[k];
+      for (let i = 0; i < U; i++) {
+        const u = i / (U - 1);
+        if (i > 0) {
+          const th = th0 + curl * u * u;
+          rho += LEN[k] * Math.sin(th) / (U - 1);
+          z += LEN[k] * Math.cos(th) / (U - 1);
+        }
+        RHO[i] = rho; ZP[i] = z;
+      }
+      for (let i = 0; i < U; i++) {
+        const u = i / (U - 1), wid = WD[k] * WU[i];
+        for (let j = 0; j < V; j++) {
+          const v = -1 + 2 * j / (V - 1);
+          const rho3 = RHO[i] + 0.05 * f * Math.sin(4 * v + 3 * k) * u * u * a;
+          const raw = v * wid / Math.max(rho3, 0.1);
+          const ang = PHI[k] + 2.2 * Math.tanh(raw / 2.2);
+          const r = Math.max(rho3, 0.02);
+          const idx = (k * U + i) * V + j;
+          sc.px[idx] = r * Math.cos(ang); sc.py[idx] = r * Math.sin(ang);
+          const zz = ZP[i] + 0.18 * a * v * v * u;
+          sc.pz[idx] = zz;
+          if (zz < zmin) zmin = zz; if (zz > zmax) zmax = zz;
+        }
+      }
+    }
+    const zc = (zmin + zmax) / 2;
+    for (let i = 0; i < M; i++) sc.pz[i] -= zc;
+    for (let k = 0; k < N; k++) gridNormals(sc, k * U * V, U, V);
+  };
+  sc.pulse = T => (T > 7 && T < 8.4) ? 1 + 0.015 * Math.sin(T * 2.3) : 1;
+  sc.view = T => ({ yaw: 0.5 + 0.85 * T, elev: (38 + 5 * Math.sin(T * 0.7)) * Math.PI / 180 });
+  return sc;
+}
+
+/* ======================= 2. СЕРДЦЕ ======================= */
+function makeHeart() {
+  const NT = 180, NP = 360, M = NT * NP;
+  const sc = makeScene("heart", "Сердце", M);
+  const f = (x, y, z) => {
+    const a = x * x + 2.25 * y * y + z * z - 1;
+    return a * a * a - x * x * z * z * z - 0.1125 * y * y * z * z * z;
+  };
+  let idx = 0;
+  for (let it = 0; it < NT; it++) {
+    const th = (it + 0.5) / NT * Math.PI, st = Math.sin(th), ct = Math.cos(th);
+    for (let ip = 0; ip < NP; ip++, idx++) {
+      const ph = ip / NP * Math.PI * 2;
+      const dx = st * Math.cos(ph), dy = st * Math.sin(ph), dz = ct;
+      let lo = 0, hi = 2.2;
+      for (let q = 0.02; q <= 2.2; q += 0.02) { if (f(dx * q, dy * q, dz * q) > 0) { hi = q; lo = q - 0.02; break; } }
+      for (let n = 0; n < 14; n++) { const mid = (lo + hi) / 2; if (f(dx * mid, dy * mid, dz * mid) > 0) hi = mid; else lo = mid; }
+      const r = (lo + hi) / 2, x = dx * r, y = dy * r, z = dz * r;
+      const e = 1e-3;
+      let gx = f(x + e, y, z) - f(x - e, y, z), gy = f(x, y + e, z) - f(x, y - e, z), gz = f(x, y, z + e) - f(x, y, z - e);
+      const gl = Math.hypot(gx, gy, gz) + 1e-9;
+      sc.px[idx] = x; sc.py[idx] = y; sc.pz[idx] = z - 0.08;
+      sc.nx[idx] = gx / gl; sc.ny[idx] = gy / gl; sc.nz[idx] = gz / gl;
+      const t = clamp((z + 1) / 2.2, 0, 1);
+      sc.cr[idx] = lerp(190, 255, t); sc.cg[idx] = lerp(18, 66, t); sc.cb[idx] = lerp(52, 108, t);
+      sc.ao[idx] = 0.85 + 0.25 * t;
+    }
+  }
+  sc.size = 0.78;
+  sc.pulse = T => {
+    if (T < 3.0 || T > T0) return 1;
+    const ph = ((T - 3.0) * 1.15) % 1;
+    const b = Math.exp(-Math.pow((ph - 0.06) / 0.07, 2)) + 0.7 * Math.exp(-Math.pow((ph - 0.30) / 0.08, 2));
+    return 1 + 0.085 * b;
+  };
+  sc.view = T => ({ yaw: 1.15 * Math.sin(0.75 * T + 0.2), elev: 0.13 + 0.05 * Math.sin(0.5 * T) });
+  return sc;
+}
+
+/* ======================= 3. БАБОЧКА ======================= */
+function makeButterfly() {
+  const SN = 64, TN = 110, WM = SN * TN;
+  const BN = 28, BV = 14, HN = 12, HV = 12, AN = 20;
+  const M = 2 * WM + BN * BV + HN * HV + 2 * AN;
+  const sc = makeScene("butterfly", "Бабочка", M);
+  const g = (x, m, s) => Math.exp(-Math.pow((x - m) / s, 2));
+  const wr = p => 0.14 + 0.92 * g(p, 1.0, 0.45) + 0.66 * g(p, 2.3, 0.40) + 0.22 * g(p, 2.78, 0.09);
+  const wx = new Float32Array(WM), wy = new Float32Array(WM), ws = new Float32Array(WM);
+  for (let i = 0; i < SN; i++) {
+    const s = (i + 1) / SN;
+    for (let j = 0; j < TN; j++) {
+      const p = (j + 0.5) / TN * Math.PI;
+      const rho = s * wr(p), id = i * TN + j;
+      wx[id] = rho * Math.sin(p); wy[id] = rho * Math.cos(p); ws[id] = s;
+      // окраска крыла
+      const m = sstep((p - 1.4) / 1.2);
+      let r = lerp(255, 232, m), gg = lerp(132, 44, m), b = lerp(24, 128, m);
+      if (s < 0.28) { const k = s / 0.28; r *= 0.45 + 0.55 * k; gg *= 0.45 + 0.55 * k; b *= 0.45 + 0.55 * k; }
+      if (Math.abs(Math.sin(p * 13)) > 0.95) { r *= 0.62; gg *= 0.62; b *= 0.62; }
+      if (s > 0.9) { r = 120; gg = 22; b = 70; }
+      else if (s > 0.78 && s < 0.86 && Math.cos(p * 9) > 0.78) { r = 255; gg = 242; b = 224; }
+      for (const o of [0, WM]) { sc.cr[o + id] = r; sc.cg[o + id] = gg; sc.cb[o + id] = b; sc.ao[o + id] = 0.95; }
+    }
+  }
+  // тело, голова, усики (статичные)
+  let o = 2 * WM;
+  const body0 = o;
+  for (let i = 0; i < BN; i++) {
+    const t = i / (BN - 1), z = -0.62 + 1.12 * t;
+    const rb = 0.03 + 0.05 * Math.pow(Math.sin(Math.PI * clamp(t * 0.95 + 0.03, 0, 1)), 0.6);
+    for (let j = 0; j < BV; j++, o++) {
+      const a = j / BV * Math.PI * 2;
+      sc.px[o] = rb * Math.cos(a); sc.py[o] = rb * Math.sin(a); sc.pz[o] = z;
+    }
+  }
+  gridNormals(sc, body0, BN, BV);
+  const head0 = o;
+  for (let i = 0; i < HN; i++) {
+    const th = (i + 0.5) / HN * Math.PI;
+    for (let j = 0; j < HV; j++, o++) {
+      const a = j / HV * Math.PI * 2;
+      sc.px[o] = 0.07 * Math.sin(th) * Math.cos(a); sc.py[o] = 0.07 * Math.sin(th) * Math.sin(a); sc.pz[o] = 0.56 + 0.07 * Math.cos(th);
+    }
+  }
+  gridNormals(sc, head0, HN, HV);
+  for (let q = body0; q < o; q++) { sc.cr[q] = 245; sc.cg[q] = 196; sc.cb[q] = 120; }
+  for (let side = -1; side <= 1; side += 2) {
+    for (let i = 0; i < AN; i++, o++) {
+      const t = i / (AN - 1);
+      sc.px[o] = side * (0.03 + 0.34 * t); sc.py[o] = -0.02 * t; sc.pz[o] = 0.62 + 0.45 * Math.sin(t * 1.4);
+      sc.nx[o] = 0; sc.ny[o] = -1; sc.nz[o] = 0;
+      sc.cr[o] = 245; sc.cg[o] = 196; sc.cb[o] = 120;
+    }
+  }
+  sc.build = function (T, bloom) {
+    const flap = 0.5 + 0.5 * Math.sin(6.3 * T);
+    const phi = 1.35 * (1 - bloom) + bloom * (0.12 + 0.95 * flap);
+    const cp = Math.cos(phi), sp = Math.sin(phi);
+    for (let side = 0; side < 2; side++) {
+      const sg = side === 0 ? 1 : -1, off = side * WM;
+      for (let id = 0; id < WM; id++) {
+        const x = wx[id], s = ws[id];
+        sc.px[off + id] = sg * x * cp;
+        sc.py[off + id] = x * sp + 0.16 * s * s;
+        sc.pz[off + id] = wy[id] - 0.2;
+      }
+      gridNormals(sc, off, SN, TN);
+    }
+  };
+  sc.size = 1.0;
+  sc.pulse = () => 1;
+  sc.view = T => ({ yaw: 0.45 * Math.sin(0.9 * T), elev: 0.20 + 0.05 * Math.sin(0.6 * T) });
+  return sc;
+}
+
+/* ======================= 4. ТЮЛЬПАНЫ ======================= */
+function makeTulips() {
+  const PU = 34, PV = 34, NPET = 6, SN_ = 40, SV_ = 10, LN_ = 28, LV_ = 12;
+  const PETB = NPET * PU * PV, STEMB = SN_ * SV_, LEAFB = 2 * LN_ * LV_;
+  const TB = PETB + STEMB + LEAFB, M = 3 * TB;
+  const sc = makeScene("tulips", "Тюльпаны", M);
+  const spec = [
+    { Lst: 1.75, hs: 0.95, lean: 0.30, az: 3.5, bx: -0.10, by: 0.04, deep: [200, 40, 110], light: [255, 150, 190] },
+    { Lst: 2.00, hs: 1.05, lean: 0.05, az: 0.0, bx: 0.00, by: 0.00, deep: [170, 10, 40], light: [255, 76, 96] },
+    { Lst: 1.65, hs: 0.90, lean: 0.32, az: 5.7, bx: 0.10, by: -0.05, deep: [235, 140, 10], light: [255, 228, 96] },
+  ];
+  const ZC = 1.35;
+  function xf(sp, x, y, z, out) {
+    let lx = x * sp.hs, ly = y * sp.hs, lz = (z + sp.Lst) * sp.hs;
+    const ca = Math.cos(sp.az), sa = Math.sin(sp.az);
+    const ax = -sa, ay = ca, cps = Math.cos(sp.lean), sps = Math.sin(sp.lean);
+    const dot = ax * lx + ay * ly;
+    const cx = ay * lz, cy = -ax * lz, cz = ax * ly - ay * lx;      // a x v
+    out[0] = lx * cps + cx * sps + ax * dot * (1 - cps) + sp.bx;
+    out[1] = ly * cps + cy * sps + ay * dot * (1 - cps) + sp.by;
+    out[2] = lz * cps + cz * sps - ZC;
+  }
+  const tmp = [0, 0, 0];
+  // статичная часть: стебли и листья + цвета лепестков
+  for (let ti = 0; ti < 3; ti++) {
+    const sp = spec[ti], base = ti * TB;
+    for (let p = 0; p < NPET; p++) {
+      for (let i = 0; i < PU; i++) {
+        const u = i / (PU - 1);
+        for (let j = 0; j < PV; j++) {
+          const id = base + (p * PU + i) * PV + j, v = Math.abs(-1 + 2 * j / (PV - 1));
+          const k = Math.pow(u, 1.2) * 0.85 + (v > 0.8 ? 0.15 : 0);
+          sc.cr[id] = lerp(sp.deep[0], sp.light[0], k); sc.cg[id] = lerp(sp.deep[1], sp.light[1], k); sc.cb[id] = lerp(sp.deep[2], sp.light[2], k);
+          sc.ao[id] = (0.58 + 0.42 * Math.pow(u, 0.7)) * (p % 2 === 0 ? 1 : 0.82);
+        }
+      }
+    }
+    const sb = base + PETB;
+    for (let i = 0; i < SN_; i++) {
+      const t = i / (SN_ - 1), z = -sp.Lst + sp.Lst * t, xs = 0.12 * Math.sin(Math.PI * t) * (ti === 1 ? -1 : 1);
+      for (let j = 0; j < SV_; j++) {
+        const a = j / SV_ * Math.PI * 2, id = sb + i * SV_ + j;
+        xf(sp, xs + 0.035 * Math.cos(a), 0.035 * Math.sin(a), z, tmp);
+        sc.px[id] = tmp[0]; sc.py[id] = tmp[1]; sc.pz[id] = tmp[2];
+        sc.cr[id] = 70; sc.cg[id] = 165; sc.cb[id] = 80; sc.ao[id] = 0.95;
+      }
+    }
+    gridNormals(sc, sb, SN_, SV_);
+    for (let side = 0; side < 2; side++) {
+      const sg = side === 0 ? 1 : -1, lb = base + PETB + STEMB + side * LN_ * LV_;
+      for (let i = 0; i < LN_; i++) {
+        const u = i / (LN_ - 1), w = 0.11 * Math.pow(Math.sin(Math.PI * Math.pow(u, 0.7)), 0.8);
+        const cxl = sg * (0.55 * Math.pow(u, 1.5) + 0.10 * Math.pow(u, 3)), czl = -sp.Lst + 0.04 + 1.35 * u;
+        for (let j = 0; j < LV_; j++) {
+          const v = -1 + 2 * j / (LV_ - 1), id = lb + i * LV_ + j;
+          xf(sp, cxl + 0.4 * w * v * sg, 0.9 * w * v, czl, tmp);
+          sc.px[id] = tmp[0]; sc.py[id] = tmp[1]; sc.pz[id] = tmp[2];
+          sc.cr[id] = lerp(45, 130, u); sc.cg[id] = lerp(135, 205, u); sc.cb[id] = lerp(60, 105, u); sc.ao[id] = 0.8 + 0.2 * u;
+        }
+      }
+      gridNormals(sc, lb, LN_, LV_);
+    }
+  }
+  sc.build = function (T, bloom) {
+    const op = 0.6 * sstep((bloom - 0.15) / 0.85);
+    for (let ti = 0; ti < 3; ti++) {
+      const sp = spec[ti], base = ti * TB;
+      for (let p = 0; p < NPET; p++) {
+        const outer = p % 2 === 0, rf = outer ? 1 : 0.86, Hh = (outer ? 1.0 : 0.9) * 0.95;
+        const phip = p * Math.PI / 3 + ti * 0.7, start = base + p * PU * PV;
+        for (let i = 0; i < PU; i++) {
+          const u = i / (PU - 1);
+          const rho = 0.04 + (0.34 + 0.08 * op) * rf * Math.pow(Math.sin(Math.PI * Math.pow(u, 0.8) * 0.98), 0.9) + op * 0.30 * Math.pow(u, 2.5) * rf;
+          const z = Hh * Math.pow(u, 0.95);
+          const wu = Math.pow(Math.sin(Math.PI * Math.pow(u, 0.75)), 0.55);
+          for (let j = 0; j < PV; j++) {
+            const v = -1 + 2 * j / (PV - 1), ang = phip + 1.22 * v * wu, id = start + i * PV + j;
+            xf(sp, rho * Math.cos(ang), rho * Math.sin(ang), z, tmp);
+            sc.px[id] = tmp[0]; sc.py[id] = tmp[1]; sc.pz[id] = tmp[2];
+          }
+        }
+        gridNormals(sc, start, PU, PV);
+      }
+    }
+  };
+  sc.size = 0.72;
+  sc.view = T => ({ yaw: 0.5 + 0.55 * T, elev: 0.30 + 0.04 * Math.sin(T * 0.8) });
+  return sc;
+}
+
+const scenes = [makeRose(), makeHeart(), makeButterfly(), makeTulips()];
+
+/* ======================= ДВИЖОК ======================= */
+let W = 0, H = 0, CW = 10, CH = 15, COLS = 0, ROWS = 0, S0 = 1080, dpr = 1;
+let depth, gB, gR, gG, gBl, touched, nTouched = 0;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  S0 = Math.min(W, H * 0.5625);
+  CW = Math.max(5, Math.round(S0 / 108)); CH = Math.round(CW * 1.5);
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH);
+  const n = COLS * ROWS;
+  depth = new Float32Array(n); gB = new Float32Array(n); gR = new Float32Array(n);
+  gG = new Float32Array(n); gBl = new Float32Array(n); touched = new Int32Array(n);
+  document.documentElement.style.setProperty("--u", (S0 / 1080) + "px");
+}
+window.addEventListener("resize", resize);
+resize();
+
+const lx0 = -0.45, ly0 = 0.55, lz0 = 0.70, ln0 = Math.hypot(lx0, ly0, lz0);
+const lx = lx0 / ln0, ly = ly0 / ln0, lz = lz0 / ln0;
+
+function draw(sc, T) {
+  const s = 0.04 + 0.96 * (1 - Math.pow(1 - clamp((T - 0.5) / 6.0, 0, 1), 2.2));
+  const bloom = sstep((T - 0.9) / 6.4);
+  if (sc.build) sc.build(T, bloom);
+  const sca = s * sc.pulse(T);
+  const vw = sc.view(T);
+  const cy_ = Math.cos(vw.yaw), sy_ = Math.sin(vw.yaw), ce = Math.cos(vw.elev), se = Math.sin(vw.elev);
+  const M = sc.M, { px, py, pz, nx, ny, nz, cr, cg, cb, ao } = sc;
+
+  // проход 1: проекция и освещение
+  let xmin = 1e9, xmax = -1e9;
+  for (let i = 0; i < M; i++) {
+    const x = px[i], y = py[i], z = pz[i];
+    const ty = sy_ * x + cy_ * y;
+    const X = cy_ * x - sy_ * y, Up = se * ty + ce * z, D = -ce * ty + se * z;
+    const tn = sy_ * nx[i] + cy_ * ny[i];
+    const nX = cy_ * nx[i] - sy_ * ny[i], nUp = se * tn + ce * nz[i], nD = -ce * tn + se * nz[i];
+    const lam = Math.abs(nX * lx + nUp * ly + nD * lz);
+    SX[i] = X * sca; SY[i] = Up * sca; SD[i] = D;
+    SH[i] = clamp((0.22 + 0.9 * lam) * ao[i] * 1.35, 0, 1.2);
+    if (SX[i] < xmin) xmin = SX[i];
+    if (SX[i] > xmax) xmax = SX[i];
+  }
+
+  // проход 2: цвет, распад, попадание в ячейки (побеждает ближайшая точка)
+  depth.fill(-1e9); nTouched = 0;
+  const dissolving = T > T0;
+  const xr = xmax - xmin + 1e-6;
+  const unit = 0.435 * S0 * sc.size, kk = S0 / 1080;
+  const cx = W / 2, cyc = H * 0.406;
+  for (let i = 0; i < M; i++) {
+    const shade = SH[i];
+    let pxx = cx + SX[i] * unit, pyy = cyc - SY[i] * unit;
+    let bright = shade > 1 ? 1 : shade;
+    const m = 0.30 + 0.95 * shade;
+    let r = cr[i] * m, g = cg[i] * m, b = cb[i] * m;
+    const hi = clamp(shade - 0.9, 0, 1) * 0.8;
+    r += (255 - r) * hi; g += (255 - g) * hi; b += (255 - b) * hi;
+    if (dissolving) {
+      const sxn = (SX[i] - xmin) / xr;
+      const delay = 0.55 * (1 - sxn) + 0.25 * R1[i];
+      const tau = clamp((T - T0 - delay) / 1.15, 0, 1);
+      if (tau >= 0.995) continue;
+      pxx += ((120 + 380 * R2[i]) * Math.pow(tau, 1.4) + 40 * Math.sin(R3[i] * 6 + T * 5) * tau) * kk;
+      pyy += (-(140 * R3[i] - 60) * tau - 90 * tau * tau + 60 * (R2[i] - 0.5) * tau) * kk;
+      const mix = Math.min(1, tau * 2.2);
+      r = r * (1 - mix) + 255 * mix; g = g * (1 - mix) + 190 * mix; b = b * (1 - mix) + 50 * mix;
+      bright = bright * Math.pow(1 - tau, 0.5) + 0.35 * tau * (1 - tau);
+    }
+    const ci = Math.floor(pxx / CW), cj = Math.floor(pyy / CH);
+    if (ci < 0 || ci >= COLS || cj < 0 || cj >= ROWS) continue;
+    const cell = cj * COLS + ci, d = SD[i];
+    if (d > depth[cell]) {
+      if (depth[cell] === -1e9) touched[nTouched++] = cell;
+      depth[cell] = d; gB[cell] = bright;
+      gR[cell] = r > 255 ? 255 : r; gG[cell] = g > 255 ? 255 : g; gBl[cell] = b > 255 ? 255 : b;
+    }
+  }
+
+  // отрисовка символов
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, W, H);
+  ctx.font = "bold " + Math.round(CW * 1.62) + 'px "DejaVu Sans Mono", Menlo, Consolas, monospace';
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  for (let n = 0; n < nTouched; n++) {
+    const cell = touched[n];
+    const cj = (cell / COLS) | 0, ci = cell - cj * COLS;
+    const r = gR[cell] | 0, g = gG[cell] | 0, b = gBl[cell] | 0;
+    const br = clamp(gB[cell], 0, 1);
+    const gi = Math.min(Math.floor(br * (RAMP.length - 1) + 0.5), RAMP.length - 1);
+    if (!dissolving) {
+      ctx.fillStyle = "rgb(" + ((r * 0.22) | 0) + "," + ((g * 0.22) | 0) + "," + ((b * 0.22) | 0) + ")";
+      ctx.fillRect(ci * CW, cj * CH, CW, CH);
+    }
+    ctx.fillStyle = "rgb(" + r + "," + g + "," + b + ")";
+    ctx.fillText(RAMP[gi], ci * CW + CW / 2, cj * CH + CH / 2 + 1);
+  }
+  // начальная и конечная точка
+  if (T < 0.7 || T > 10.1) {
+    const a = T < 0.7 ? 1 : sstep((T - 10.1) / 0.5);
+    ctx.fillStyle = "rgba(255,235,240," + a + ")";
+    ctx.fillText(".", Math.floor(cx / CW) * CW + CW / 2, Math.floor(cyc / CH) * CH + CH / 2 + 1);
+  }
+  const ta = sstep((T - 6.6) / 0.9) * (1 - sstep((T - 11.6) / 0.7));
+  greet.style.opacity = ta.toFixed(3);
+}
+
+/* ======================= ПЕРЕКЛЮЧЕНИЕ СЦЕН ======================= */
+const nav = document.getElementById("nav");
+const chips = scenes.map((sc, i) => {
+  const b = document.createElement("button");
+  b.type = "button"; b.textContent = sc.label;
+  b.addEventListener("click", () => { setScene(i); t0 = performance.now(); });
+  nav.appendChild(b);
+  return b;
+});
+let idx = -1, t0 = performance.now(), frozen = null;
+function setScene(i) {
+  idx = i;
+  const tx = CONFIG.texts[scenes[i].key];
+  t1.textContent = tx[0]; t2.textContent = tx[1];
+  chips.forEach((b, k) => b.setAttribute("aria-current", k === i ? "true" : "false"));
+}
+setScene(0);
+cv.addEventListener("pointerdown", () => { setScene((idx + 1) % scenes.length); t0 = performance.now(); });
+window.addEventListener("keydown", e => {
+  if (e.key === "ArrowRight" || e.key === " ") { setScene((idx + 1) % scenes.length); t0 = performance.now(); }
+  if (e.key === "ArrowLeft") { setScene((idx + scenes.length - 1) % scenes.length); t0 = performance.now(); }
+});
+window.__seek = (i, T) => { frozen = { i, T }; };   // для проверки кадров
+
+function loop(now) {
+  let T;
+  if (frozen) { if (idx !== frozen.i) setScene(frozen.i); T = frozen.T; }
+  else {
+    let el = (now - t0) / 1000;
+    while (el >= CONFIG.period) { t0 += CONFIG.period * 1000; el -= CONFIG.period; setScene((idx + 1) % scenes.length); }
+    T = el;
+  }
+  draw(scenes[idx], T);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
